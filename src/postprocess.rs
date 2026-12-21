@@ -11,24 +11,22 @@ pub struct Detection {
 }
 
 pub fn postprocess(preds: &Tensor, lb: &Letterbox, conf: f32, iou: f32) -> Result<Vec<Detection>> {
-    let rows = preds.squeeze(0)?.t()?.contiguous()?.to_vec2::<f32>()?;
     let unletter = |v: f32, pad: u32, max: u32| ((v - pad as f32) / lb.scale).clamp(0.0, max as f32);
 
-    let mut candidates = Vec::new();
-    for row in rows {
-        let (class_id, &score) = row[4..].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
-        if score < conf {
-            continue;
-        }
-        let (cx, cy, w, h) = (row[0], row[1], row[2], row[3]);
-        let bbox = [
-            unletter(cx - w / 2.0, lb.pad_x, lb.width),
-            unletter(cy - h / 2.0, lb.pad_y, lb.height),
-            unletter(cx + w / 2.0, lb.pad_x, lb.width),
-            unletter(cy + h / 2.0, lb.pad_y, lb.height),
-        ];
-        candidates.push(Detection { class_id, score, bbox });
-    }
+    // Map boxes back to the original image
+    let mut candidates: Vec<Detection> = filter(preds, conf)?
+        .into_iter()
+        .map(|[cx, cy, w, h, score, class]| Detection {
+            class_id: class as usize,
+            score,
+            bbox: [
+                unletter(cx - w / 2.0, lb.pad_x, lb.width),
+                unletter(cy - h / 2.0, lb.pad_y, lb.height),
+                unletter(cx + w / 2.0, lb.pad_x, lb.width),
+                unletter(cy + h / 2.0, lb.pad_y, lb.height),
+            ],
+        })
+        .collect();
 
     // NMS
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -42,6 +40,29 @@ pub fn postprocess(preds: &Tensor, lb: &Letterbox, conf: f32, iou: f32) -> Resul
         }
     }
     Ok(kept)
+}
+
+// Score filter: keep anchors whose best class score >= conf, as rows of (cx, cy, w, h, score, class)
+fn filter(preds: &Tensor, conf: f32) -> Result<Vec<[f32; 6]>> {
+    let preds = preds.squeeze(0)?;
+
+    // GPU: one custom kernel, then copy only the kept rows
+    #[cfg(feature = "cuda")]
+    if preds.device().is_cuda() {
+        let out = preds.apply_op1_no_bwd(&crate::cuda_ops::FilterOp { conf })?;
+        let count = out.narrow(0, 0, 1)?.to_vec1::<f32>()?[0] as usize;
+        let rows = out.narrow(0, 1, 6 * count)?.to_vec1::<f32>()?;
+        return Ok(rows.chunks_exact(6).map(|r| [r[0], r[1], r[2], r[3], r[4], r[5]]).collect());
+    }
+
+    let mut rows = Vec::new();
+    for row in preds.t()?.contiguous()?.to_vec2::<f32>()? {
+        let (class_id, &score) = row[4..].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        if score >= conf {
+            rows.push([row[0], row[1], row[2], row[3], score, class_id as f32]);
+        }
+    }
+    Ok(rows)
 }
 
 fn box_iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {

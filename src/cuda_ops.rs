@@ -59,6 +59,34 @@ impl CustomOp1 for LetterboxOp {
     }
 }
 
+pub struct FilterOp {
+    pub conf: f32,
+}
+
+impl CustomOp1 for FilterOp {
+    fn name(&self) -> &'static str {
+        "filter_candidates"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        bail!("filter kernel is CUDA only")
+    }
+
+    fn cuda_fwd(&self, storage: &CudaStorage, layout: &Layout) -> Result<(CudaStorage, Shape)> {
+        let (rows, n) = layout.shape().dims2()?;
+        let preds = contiguous::<f32>(storage, layout)?;
+        let dev = &storage.device;
+        let func = dev.get_or_load_custom_func("filter_candidates", MODULE, ptx()?)?;
+        let out = dev.alloc_zeros::<f32>(1 + 6 * n)?;
+
+        let (n_i, classes) = (n as i32, rows as i32 - 4);
+        let mut builder = func.builder();
+        builder.arg(&preds).arg(&n_i).arg(&classes).arg(&self.conf).arg(&out);
+        unsafe { builder.launch(LaunchConfig::for_num_elems(n as u32)) }.w()?;
+        Ok((CudaStorage::wrap_cuda_slice(out, dev.clone()), Shape::from(1 + 6 * n)))
+    }
+}
+
 pub struct ConvOp {
     pub stride: usize,
     pub padding: usize,
@@ -90,11 +118,13 @@ impl CustomOp3 for ConvOp {
         let (x, weight, bias) = (contiguous::<f32>(xs, xl)?, contiguous::<f32>(ws, wl)?, contiguous::<f32>(bs, bl)?);
 
         let dev = &xs.device;
-        let func = dev.get_or_load_custom_func("conv2d_bias_silu", MODULE, ptx()?)?;
+        // Tile height = output channels per block: smaller tiles only for layers with few channels
+        let bm = [16, 32].into_iter().find(|&bm| c_out <= bm).unwrap_or(64);
+        let func = dev.get_or_load_custom_func(&format!("conv2d_bias_silu_{bm}"), MODULE, ptx()?)?;
         let out = unsafe { dev.alloc::<f32>(n * c_out * oh * ow)? };
 
         let cfg = LaunchConfig {
-            grid_dim: ((oh * ow).div_ceil(64) as u32, c_out.div_ceil(64) as u32, n as u32),
+            grid_dim: ((oh * ow).div_ceil(4096 / bm) as u32, c_out.div_ceil(bm) as u32, n as u32),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };

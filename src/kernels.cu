@@ -35,11 +35,11 @@ extern "C" __global__ void letterbox(
 }
 
 // Conv2d + bias + SiLU in one kernel (implicit GEMM, no im2col)
-#define BM 64
-#define BN 64
+// Tile = BM output channels x BN pixels; 256 threads, each computes 4x4 outputs
 #define BK 16
 
-extern "C" __global__ void __launch_bounds__(256) conv2d_bias_silu(
+template <int BM, int BN>
+__device__ __forceinline__ void conv_tile(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
     float* __restrict__ out,
     int c_in, int h, int wd, int c_out, int oh, int ow, int k, int stride, int pad, int silu)
@@ -54,7 +54,7 @@ extern "C" __global__ void __launch_bounds__(256) conv2d_bias_silu(
     const int p0 = blockIdx.x * BN;
     const float* xn = x + (size_t)blockIdx.z * c_in * h * wd;
     const int tid = threadIdx.x;
-    const int tx = tid % 16, ty = tid / 16;
+    const int tx = tid % (BN / 4), ty = tid / (BN / 4);
 
     const int a_k = tid % BK;
     const int b_p = tid % BN;
@@ -113,4 +113,39 @@ extern "C" __global__ void __launch_bounds__(256) conv2d_bias_silu(
             outn[(size_t)co * P + p] = v;
         }
     }
+}
+
+#define CONV_KERNEL(BM, BN)                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) conv2d_bias_silu_##BM(                       \
+        const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,  \
+        float* __restrict__ out,                                                                   \
+        int c_in, int h, int wd, int c_out, int oh, int ow, int k, int stride, int pad, int silu)  \
+    {                                                                                              \
+        conv_tile<BM, BN>(x, w, bias, out, c_in, h, wd, c_out, oh, ow, k, stride, pad, silu);      \
+    }
+
+CONV_KERNEL(64, 64)
+CONV_KERNEL(32, 128)
+CONV_KERNEL(16, 256)
+
+// Postprocess: keep anchors whose best class score >= conf; out[0] = count, then rows of (cx, cy, w, h, score, class)
+extern "C" __global__ void filter_candidates(
+    const float* __restrict__ preds, int n, int num_classes, float conf, float* __restrict__ out)
+{
+    int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n) return;
+    float best = preds[4 * n + a];
+    int cls = 0;
+    for (int c = 1; c < num_classes; ++c) {
+        float s = preds[(4 + c) * n + a];
+        if (s >= best) {
+            best = s;
+            cls = c;
+        }
+    }
+    if (best < conf) return;
+    float* row = out + 1 + 6 * (int)atomicAdd(&out[0], 1.0f);
+    for (int k = 0; k < 4; ++k) row[k] = preds[k * n + a];
+    row[4] = best;
+    row[5] = (float)cls;
 }
