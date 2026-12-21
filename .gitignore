@@ -3,3 +3,4 @@
 *.pt
 *.onnx
 /output.jpg
+/profiles

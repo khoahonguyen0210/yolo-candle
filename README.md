@@ -33,13 +33,16 @@ YOLOv8n, `assets/bus.jpg` (810x1080) letterboxed to 640x640, RTX 5070 Laptop, WS
 
 | Backend                      | Preprocess | Inference | Postprocess | Total |
 | ---------------------------- | ---------- | --------- | ----------- | ----- |
+| Ultralytics (PyTorch) CPU    | 0.9        | 17.0      | 0.5         | 18.4  |
+| Ultralytics (PyTorch) CUDA   | 0.8        | 3.5       | 0.6         | 4.9   |
 | ONNX Runtime CPU             | 2.4        | 25.6      | 0.2         | 28.2  |
 | ONNX Runtime CUDA            | 2.7        | 5.6       | 0.2         | 8.5   |
 | Candle CPU                   | 11.5       | 256.1     | 2.0         | 269.6 |
 | Candle CUDA                  | 7.9        | 16.2      | 1.3         | 25.4  |
 | Candle CUDA + BN folding     | 6.6        | 11.0      | 1.2         | 18.8  |
-| Candle CUDA + custom kernels | 0.6        | 5.9       | 1.2         | 7.7   |
+| Candle CUDA + custom kernels | 0.5        | 6.2       | 1.2         | 7.9   |
 
+- Ultralytics: `scripts/bench_ultralytics.py` (PyTorch from `https://download.pytorch.org/whl/cu130`), `rect=False`, median of 15 runs after 5 warm-up runs.
 - ONNX Runtime: the reference Rust CLI, `ultralytics-inference predict --model yolov8n.onnx --source assets/bus.jpg --rect false --device cpu|cuda:0`, median of 5 (CPU) / 10 (CUDA) runs. Its inference time includes copying the input to the GPU and the output back; Candle's does not.
-- ONNX Runtime alone, `session.run` median of 100 runs (`scripts/bench_ort.py`): 16.6 ms CPU, 4.2 ms CUDA.
+- ONNX Runtime alone, `session.run` median of 100 runs (`scripts/bench_ort.py`): 16.6-20.1 ms CPU, 3.6-4.2 ms CUDA across runs.
 - Candle: `cargo run --release [--features cuda] -- assets/bus.jpg [--cpu]`, median of 5 (CPU) / 10 (CUDA) runs. BN folding also brings Candle CPU inference to 167.9 ms.
