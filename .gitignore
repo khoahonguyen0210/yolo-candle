@@ -1,0 +1,5 @@
+/target
+/weights
+*.pt
+*.onnx
+/output.jpg
